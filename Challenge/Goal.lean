@@ -15,3 +15,5 @@ instance (m₁ m₂ : Message) : Decidable (Breakthrough m₁ m₂) := by
   infer_instance
 
 end Challenge
+
+-- CI rejection test; not a proposed change.
