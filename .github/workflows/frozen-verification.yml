@@ -56,7 +56,8 @@ jobs:
           git fetch --no-tags --depth=1 origin "$SPEC_COMMIT"
           git archive "$SPEC_COMMIT" | tar -x -C "$work/spec"
           if [[ "$GITHUB_EVENT_NAME" == pull_request_target ]]; then
-            git fetch --no-tags --depth=1 origin "$BASE_SHA" "refs/pull/$PR_NUMBER/head"
+            git fetch --no-tags --depth=1 origin "$BASE_SHA"
+            git fetch --no-tags --depth=1 origin "refs/pull/$PR_NUMBER/head"
             [[ "$(git rev-parse FETCH_HEAD)" == "$HEAD_SHA" ]] || {
               echo "Candidate changed; the new event must verify its own commit."
               exit 1
