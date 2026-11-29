@@ -1,0 +1,148 @@
+name: Frozen Lean verification
+
+on:
+  push:
+    branches: [main]
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SPEC_COMMIT: cecdec90e6c66a29d0fae07f6d467fb7c2b03b47
+  STATUS_CONTEXT: frozen-lean/breakthrough
+
+jobs:
+  pending:
+    if: github.event_name == 'pull_request_target'
+    runs-on: ubuntu-24.04
+    permissions:
+      statuses: write
+    steps:
+      - name: Mark exact candidate commit pending
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -eu
+          gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" \
+            -f state=pending -f context="$STATUS_CONTEXT" \
+            -f description="Waiting for frozen Lean verifier" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
+  verify:
+    if: always() && (github.event_name != 'pull_request_target' || needs.pending.result == 'success')
+    needs: [pending]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Fetch immutable specification and inspect candidate as data
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/frozen-verification"
+          mkdir -p "$work/objects" "$work/spec"
+          cd "$work/objects"
+          git init -q
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git fetch --no-tags --depth=1 origin "$SPEC_COMMIT"
+          git archive "$SPEC_COMMIT" | tar -x -C "$work/spec"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request_target ]]; then
+            git fetch --no-tags --depth=1 origin "$BASE_SHA" "refs/pull/$PR_NUMBER/head"
+            [[ "$(git rev-parse FETCH_HEAD)" == "$HEAD_SHA" ]] || {
+              echo "Candidate changed; the new event must verify its own commit."
+              exit 1
+            }
+            python3 - <<'PY'
+          import os, subprocess
+          from pathlib import Path
+          base, head = os.environ["BASE_SHA"], os.environ["HEAD_SHA"]
+          def git(*args):
+              return subprocess.check_output(["git", *args])
+          changed = git("diff", "--name-only", "--no-renames", "-z", base, head).split(b"\0")
+          changed = [p for p in changed if p]
+          if changed != [b"submission/messages.json"]:
+              raise SystemExit("Rejected: only submission/messages.json may change; found " + repr(changed))
+          entry = git("ls-tree", head, "--", "submission/messages.json")
+          if not entry.startswith(b"100644 blob "):
+              raise SystemExit("Rejected: candidate must be an ordinary non-executable file")
+          size = int(git("cat-file", "-s", head + ":submission/messages.json"))
+          if size > 1048576:
+              raise SystemExit("Rejected: CI candidate exceeds 1 MiB JSON budget")
+          witness = git("show", head + ":submission/messages.json")
+          path = Path(os.environ["RUNNER_TEMP"]) / "frozen-verification" / "candidate.json"
+          path.write_bytes(witness)
+          PY
+          else
+            git fetch --no-tags --depth=1 origin "$GITHUB_SHA"
+            # The exact trusted files from the original specification must be unchanged.
+            python3 - <<'PY'
+          import os, subprocess
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"]) / "frozen-verification" / "spec"
+          sha = os.environ["GITHUB_SHA"]
+          for line in (root / "SHA256SUMS").read_text().splitlines():
+              _, path = line.split("  ", 1)
+              candidate = subprocess.check_output(["git", "show", sha + ":" + path])
+              if candidate != (root / path).read_bytes():
+                  raise SystemExit("Frozen specification altered: " + path)
+          if subprocess.check_output(["git", "show", sha + ":SHA256SUMS"]) != (root / "SHA256SUMS").read_bytes():
+              raise SystemExit("Frozen manifest altered")
+          print("Frozen specification and manifest match the original commit")
+          PY
+          fi
+
+      - name: Install official pinned Lean 4 toolchain
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/lean-release"
+          curl --fail --location --retry 3 --silent --show-error \
+            https://github.com/leanprover/lean4/releases/download/v4.19.0/lean-4.19.0-linux.tar.zst \
+            -o "$RUNNER_TEMP/lean.tar.zst"
+          tar --zstd -xf "$RUNNER_TEMP/lean.tar.zst" -C "$RUNNER_TEMP/lean-release" --strip-components=1
+          "$RUNNER_TEMP/lean-release/bin/lean" --version | tee "$RUNNER_TEMP/lean-version.txt"
+          grep -F 'commit 6caaee842e94' "$RUNNER_TEMP/lean-version.txt"
+          echo "$RUNNER_TEMP/lean-release/bin" >> "$GITHUB_PATH"
+
+      - name: Validate frozen specification
+        working-directory: ${{ runner.temp }}/frozen-verification/spec
+        run: make self-test
+
+      - name: Verify submitted certificate with frozen Lean kernel
+        if: github.event_name == 'pull_request_target'
+        working-directory: ${{ runner.temp }}/frozen-verification/spec
+        run: python3 verify.py "$RUNNER_TEMP/frozen-verification/candidate.json" --timeout 600
+
+  publish-status:
+    if: always() && github.event_name == 'pull_request_target'
+    needs: [pending, verify]
+    runs-on: ubuntu-24.04
+    permissions:
+      statuses: write
+    steps:
+      - name: Publish result to exact candidate commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          VERIFY_RESULT: ${{ needs.verify.result }}
+          PENDING_RESULT: ${{ needs.pending.result }}
+        run: |
+          set -eu
+          state=failure
+          desc="Frozen verifier rejected or did not finish"
+          if [[ "$VERIFY_RESULT" == success && "$PENDING_RESULT" == success ]]; then
+            state=success
+            desc="Frozen Lean kernel verified the certificate"
+          fi
+          gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" \
+            -f state="$state" -f context="$STATUS_CONTEXT" -f description="$desc" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          [[ "$state" == success ]]

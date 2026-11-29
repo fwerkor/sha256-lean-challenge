@@ -94,3 +94,15 @@ python3 verify.py submission/messages.json --certificate Certificate.lean
 `python3 verify.py <candidate.json>`，退出码为 0 并输出
 `BREAKTHROUGH VERIFIED`。这证明了固定数学命题对具体字节串成立。
 学术优先权及是否超越最新成果仍需要独立文献复核。
+
+## GitHub CI
+
+主分支 CI 只使用初始可信规范 commit
+`cecdec90e6c66a29d0fae07f6d467fb7c2b03b47` 中的验证器。
+PR 只允许修改普通文件 `submission/messages.json`，且 CI 只提取该文件
+的数据，不 checkout 或运行 PR 提交的代码。CI 输入上限为 1 MiB JSON，
+每个 Lean 子进程最多 600 秒；超时不代表数学命题为假。
+PR 的 `frozen-lean/breakthrough` 状态绑定到实际提交 SHA，只有证书验证成功
+才通过。主分支的自检通过仅代表规范正常，不代表突破。
+GitHub 仓库管理员仍有权限重新配置保护规则；独立验收必须继续使用
+上述固定 commit 或受保护的基准标签。
